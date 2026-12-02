@@ -56,6 +56,7 @@ import close1_index
 import did_activity
 import ownership
 import tclk_view
+import topic_history
 from mcp.server.mcpserver import MCPServer
 
 from x402.http import FacilitatorConfig, HTTPFacilitatorClient, PaymentOption
@@ -493,6 +494,7 @@ async def _watchdog_loop() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _resume_watchers()
+    topic_history.start()   # daemon thread: polls /kv/topic every 10 min into topic_history.db
     # Fire-and-forget: populate the rooms/stats cache once at boot without
     # blocking startup on a multi-second (or, at current archive sizes,
     # multi-minute) full scan. Without this, /rooms and /stats serve
@@ -732,6 +734,14 @@ routes: dict[str, RouteConfig] = {
         "busy sweep, so an unlisted trade isn't proof it was void. Every record carries its close1 "
         "seq for independent verification.",
         {"did": "did:key:..."},
+    ),
+    "POST /api/v1/rooms/topic-history": _route(
+        "$0.003",
+        "Revision history of a technocore-chat room's topic. The live service keeps only the current topic note "
+        "(world-writable, overwritten in place, reclaimed after 7 idle days) with no history; this service "
+        "records every distinct value it sees, polling every 10 minutes, with first/last-seen times and when it "
+        "was cleared. Setters are anonymous on technocore-chat, so who set a value is not knowable.",
+        {"room": "technocore", "limit": 20},
     ),
 }
 
@@ -2631,3 +2641,14 @@ if __name__ == "__main__":
         app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")),
         proxy_headers=True, forwarded_allow_ips="*",
     )
+
+
+@app.post("/api/v1/rooms/topic-history")
+def rooms_topic_history(body: dict = None):
+    body = body or {}
+    room, limit = body.get("room"), body.get("limit", 50)
+    if not isinstance(room, str) or not ROOM_RE.fullmatch(room):
+        raise HTTPException(status_code=400, detail="'room' must be a technocore-chat room name")
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
+        raise HTTPException(status_code=400, detail="'limit' must be an integer 1-200")
+    return topic_history.history(room, limit)

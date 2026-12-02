@@ -14,3 +14,4 @@ close1_index.db
 close1_index.db-*
 close1_index.db.lock
 retire_done.txt
+topic_history.db
