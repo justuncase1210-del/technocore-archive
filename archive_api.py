@@ -2251,23 +2251,27 @@ from mcp.server.transport_security import TransportSecuritySettings
 # public port returned "Invalid Host header" (421) until this was set
 # explicitly. Origin is only checked when a client sends one (most non-
 # browser MCP clients don't), so allowed_origins matters less than hosts.
-app.mount(
-    "/",
-    mcp_server.streamable_http_app(
-        transport_security=TransportSecuritySettings(
-            allowed_hosts=[
-                _PUBLIC_NETLOC,
-                "localhost:8000",
-                "127.0.0.1:8000",
-            ],
-            allowed_origins=[
-                PUBLIC_URL,
-                "http://localhost:8000",
-                "http://127.0.0.1:8000",
-            ],
+def _mount_mcp() -> None:
+    """Mounted LAST (called just before startup): a Mount at "/" matches every path, so any route registered
+    after it was unreachable -- the payment layer still answered 402, but a paid request fell through to the
+    MCP app and got a plain 404 (8 priced routes, found 2026-12-03 by a real paid test)."""
+    app.mount(
+        "/",
+        mcp_server.streamable_http_app(
+            transport_security=TransportSecuritySettings(
+                allowed_hosts=[
+                    _PUBLIC_NETLOC,
+                    "localhost:8000",
+                    "127.0.0.1:8000",
+                ],
+                allowed_origins=[
+                    PUBLIC_URL,
+                    "http://localhost:8000",
+                    "http://127.0.0.1:8000",
+                ],
+            ),
         ),
-    ),
-)
+    )
 
 
 MAX_VOTERS_IN_RESPONSE = 500
@@ -2742,12 +2746,24 @@ def rooms_topic_history(body: dict = None):
     return topic_history.history(room, limit)
 
 
+_mount_mcp()
+
+
 def _unhandled_priced_routes() -> list[str]:
     """Priced routes with no handler. The payment layer answers 402 for them anyway, so an unpaid probe looks
     healthy while every paying buyer gets 404 -- exactly what happened to topic-history (2026-12-02), whose route
     was defined below the uvicorn.run() call and so never registered."""
-    have = {(m, r.path) for r in app.routes for m in (getattr(r, "methods", None) or ())}
-    return [k for k in routes if tuple(k.split(" ", 1)) not in have]
+    # Ask the router which route actually answers each priced request, in order -- a route that exists but sits
+    # behind an earlier catch-all (the "/" MCP mount) is just as unreachable as a missing one.
+    from starlette.routing import Match
+    bad = []
+    for key in routes:
+        method, path = key.split(" ", 1)
+        scope = {"type": "http", "method": method, "path": path, "root_path": "", "query_string": b"", "headers": []}
+        winner = next((r for r in app.router.routes if r.matches(scope)[0] == Match.FULL), None)
+        if not (winner is not None and getattr(winner, "path", None) == path and method in (getattr(winner, "methods", None) or ())):
+            bad.append(key)
+    return bad
 
 
 if __name__ == "__main__":
