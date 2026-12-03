@@ -182,6 +182,10 @@ identities, not assumed from docs):
   secp256k1.Signature.fromBytes(bytes, "recovered").recoverPublicKey(digest)
   path instead, which recovers correctly every time.
 
+**Disabled by default since 2026-12-03** (returns 410; set `TCLK_RAIL_ENABLED=1` to turn it back on): it settled
+strangers' transfers through the operator's own CDP account and earned nothing. Callers should submit through their
+own facilitator. The design notes below are kept for reference.
+
 POST /api/v1/tclk/rail/settle -- free, not payment-gated -- is the relay
 x402-rail.mjs's claim() calls to actually submit a previously-signed
 authorization to this service's own CDP facilitator. Not payment-gated

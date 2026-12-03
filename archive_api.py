@@ -1890,6 +1890,9 @@ from x402.mechanisms.evm.default_assets import DEFAULT_ASSETS
 AUTHORIZATION_FIELDS = ("from", "to", "value", "validAfter", "validBefore", "nonce")
 
 
+# Off by default since 2026-12-03 (owner's call): the relay settles strangers' transfers through the operator's own
+# CDP account and earns nothing. TCLK_RAIL_ENABLED=1 turns it back on.
+TCLK_RAIL_ENABLED = os.getenv("TCLK_RAIL_ENABLED") == "1"
 RAIL_PER_IP_PER_HOUR = 10
 RAIL_PER_DAY = 100
 _rail_hits: dict = {}
@@ -1927,6 +1930,9 @@ async def tclk_rail_settle(request: Request, body: dict = None):
     infrastructure use, so gating it with a second charge would be an
     unwelcome extra toll on top of a deal the two parties already settled
     between themselves."""
+    if not TCLK_RAIL_ENABLED:
+        raise HTTPException(status_code=410, detail="The tclk settlement relay is disabled on this server. Submit the "
+                                                    "signed authorization through your own x402 facilitator instead.")
     body = body or {}
     authorization = body.get("authorization")
     signature = body.get("signature")
