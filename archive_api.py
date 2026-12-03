@@ -526,7 +526,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Technocore Archive API", version="1.0.0", lifespan=lifespan)
 
-WALLET_ADDRESS = os.getenv("WALLET_ADDRESS", "0x41595e02275629126aD11551E39ee9Ac8531Ad3C")
+WALLET_ADDRESS = os.getenv("WALLET_ADDRESS", "0x12762558160D3BA0d9F04c8415dF76A8701c1Ce3")
 FACILITATOR_URL = os.getenv("X402_FACILITATOR_URL", "https://x402.org/facilitator")
 NETWORK: Network = os.getenv("X402_NETWORK", "eip155:84532")
 

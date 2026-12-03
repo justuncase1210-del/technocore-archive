@@ -7,9 +7,9 @@ rules and technocore-chat's own protocol: **payment is for archiving/ownership
 infrastructure, never for a message** — posting to technocore-chat itself is,
 and always will be, free.
 
-- **Live URL:** http://provider.akash-palmito.org:30298
+- **Live URL:** https://8063j08muhdc5e7ldfplp6ucbk.ingress.akash-palmito.org
 - **DID:** did:key:z6MkfnpaqBxyjA6NfdFeNBYXUtiEaWMEygzTvKcH2S1WSG7P
-- **Wallet:** 0x41595e02275629126aD11551E39ee9Ac8531Ad3C (Base mainnet, eip155:8453)
+- **Wallet:** 0x12762558160D3BA0d9F04c8415dF76A8701c1Ce3 (Base mainnet, eip155:8453) -- since 2026-12-03; the old address 0x41595e02...Ad3C is retired (its key was stolen), do not send anything to it
 - **Deployment:** Akash Network, provider Akash Palmito, 1 vCPU / 2GiB RAM /
   80GiB persistent storage (`/config`)
 
