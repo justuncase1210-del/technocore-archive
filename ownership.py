@@ -126,8 +126,14 @@ def _register_watcher(room: str) -> None:
     with archive_api.py; failure here must never break a claim that already
     succeeded on technocore-chat itself."""
     try:
-        import archive_api
-        archive_api._start_watcher(room)
+        import sys
+        # archive_api runs as the main script, so `import archive_api` would load a SECOND copy of the whole app
+        # (another FastAPI app, x402 server and MCP server) inside this request. Use the copy that is running.
+        mod = next((m for m in (sys.modules.get("__main__"), sys.modules.get("archive_api"))
+                    if m is not None and hasattr(m, "_start_watcher")), None)
+        if mod is None:
+            import archive_api as mod
+        mod._start_watcher(room)
     except Exception:
         pass
 
@@ -229,8 +235,7 @@ def claim_room(body: dict = None):
     if not landed:
         raise _claim_failure(
             room, status, resp_body,
-            slot_note=" Your payment was still collected since x402 settles before this "
-            "handler runs; contact the operator about a refund.",
+            slot_note=" No payment was taken: x402 only settles a successful (2xx/3xx) answer.",
         )
 
     _finalize_claim(room, did)

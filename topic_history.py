@@ -24,6 +24,7 @@ BASE_URL = "https://technocore.chat"
 DB_PATH = Path(__file__).parent / "topic_history.db"
 POLL_SECONDS = 600
 MAX_VALUE = 4096                 # a note can be bigger; the stored copy is capped
+MAX_ROWS_PER_ROOM = 500          # newest versions kept per room
 _started = threading.Event()
 
 
@@ -68,6 +69,9 @@ def record(conn: sqlite3.Connection, room: str, value, now: int) -> bool:
     if row is None and value is None:
         return False
     conn.execute("INSERT INTO topics(room, value, first_seen, last_seen) VALUES (?,?,?,?)", (room, value, now, now))
+    # topics are world-writable: someone flipping one every poll must not grow the file without bound
+    conn.execute("DELETE FROM topics WHERE room=? AND rowid NOT IN (SELECT rowid FROM topics WHERE room=? "
+                 "ORDER BY first_seen DESC, rowid DESC LIMIT ?)", (room, room, MAX_ROWS_PER_ROOM))
     return True
 
 

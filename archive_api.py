@@ -48,7 +48,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 import archive_store
@@ -174,15 +174,19 @@ def _start_watcher(room: str) -> str:
     unconditionally, uncapped: it already counts toward existing disk usage,
     so refusing to resume it on restart wouldn't free any capacity, it would
     just silently stop archiving a room someone already paid for."""
-    archive_exists = (ARCHIVE_DIR / f"{room}.jsonl").exists()
-    if _is_already_watched(room):
-        return "already_watching"
-    if not archive_exists and _watched_room_count() >= MAX_WATCHED_ROOMS:
-        return "capacity_reached"
-    ROOMS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(ROOMS_FILE, "a", encoding="utf-8") as f:
-        f.write(room + "\n")
-    return "started"
+    with _watcher_lock:   # a paid register and a claim (worker thread) can race: no duplicate line, no cap overshoot
+        archive_exists = (ARCHIVE_DIR / f"{room}.jsonl").exists()
+        if _is_already_watched(room):
+            return "already_watching"
+        if not archive_exists and _watched_room_count() >= MAX_WATCHED_ROOMS:
+            return "capacity_reached"
+        ROOMS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(ROOMS_FILE, "a", encoding="utf-8") as f:
+            f.write(room + "\n")
+        return "started"
+
+
+_watcher_lock = threading.Lock()
 
 
 def _watch_all_is_running() -> bool:
@@ -526,6 +530,15 @@ WALLET_ADDRESS = os.getenv("WALLET_ADDRESS", "0x41595e02275629126aD11551E39ee9Ac
 FACILITATOR_URL = os.getenv("X402_FACILITATOR_URL", "https://x402.org/facilitator")
 NETWORK: Network = os.getenv("X402_NETWORK", "eip155:84532")
 
+# Fail closed (same rule as sovereign_ai's x402 server): if the environment does not load, the defaults above are
+# Base Sepolia + the testnet-only x402.org facilitator, and the archive would quietly sell for test USDC.
+if NETWORK != "eip155:8453" and os.getenv("X402_ALLOW_TESTNET") != "1":
+    sys.exit(f"refusing to start: X402_NETWORK is {NETWORK!r}, not Base mainnet (eip155:8453). "
+             "Set X402_ALLOW_TESTNET=1 only for local testing.")
+if NETWORK == "eip155:8453" and not (os.getenv("CDP_API_KEY_ID") and os.getenv("CDP_API_KEY_SECRET")):
+    sys.exit("refusing to start: Base mainnet needs CDP_API_KEY_ID and CDP_API_KEY_SECRET "
+             "(the default x402.org facilitator only settles on testnets).")
+
 if os.getenv("CDP_API_KEY_ID") and os.getenv("CDP_API_KEY_SECRET"):
     from cdp.x402 import create_facilitator_config
     facilitator_config = create_facilitator_config()
@@ -610,7 +623,8 @@ routes: dict[str, RouteConfig] = {
         "technocore-chat itself is, and always will be, free. Once registered, use "
         "search/export on the same room. One-time fee per room. Capped at 50 total "
         "watched rooms per instance -- check GET /rooms first if you're unsure whether "
-        "there's room, since a rejection past the cap still consumes payment.",
+        "there's room. A room that is already archived, or a rejection past the cap, is answered with an "
+        "error and is not charged.",
         {"room": "your-room-name"},
     ),
     "POST /api/v1/archive/verify": _route(
@@ -795,10 +809,8 @@ async def _index_ready(st: dict | None = None, check=None, db: Path | None = Non
 
 class _DidIndexReadyGuard:
     """Sits OUTSIDE PaymentMiddlewareASGI (Starlette runs the most recently
-    added middleware first). x402 settles before a route handler runs, so a
-    handler-level "index not built yet" would still take the caller's money --
-    answering here, before the payment layer ever sees the request, makes that
-    case a free 503 instead."""
+    added middleware first). x402 only settles a response below 400, so a handler-level 503 would not charge
+    either -- but answering here also skips the payment round trip (verify) for a request that cannot succeed."""
 
     def __init__(self, app):
         self.app = app
@@ -1290,6 +1302,70 @@ def about():
     return PlainTextResponse("\n".join(lines))
 
 
+MAX_UNBOUNDED_REPEATS = 2
+
+
+def _regex_risk(pattern: str, flags: int = 0) -> str | None:
+    """Why this pattern could backtrack for minutes on a single message, or None. Python's `re` has no timeout and
+    the scan deadline is only checked BETWEEN messages, so one catastrophic pattern (e.g. "(a+)+$") pins a CPU and
+    holds a heavy-scan slot until the process dies. Refused: a repeat inside a repeat, an alternation inside a
+    repeat (the parser already turns (a|b)+ into a character class, which is fine), backreferences, and more than
+    MAX_UNBOUNDED_REPEATS open-ended repeats in total (".*a.*b.*c" is n^3 per message)."""
+    from re import _constants as C, _parser as P
+    try:
+        tree = P.parse(pattern, flags)
+    except re.error:
+        return None                      # re.compile reports the syntax error itself
+    reps = (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT)
+    unbounded = 0
+
+    def walk(items, in_repeat):
+        nonlocal unbounded
+        for op, av in items:
+            if op in reps:
+                lo, hi, sub = av
+                if hi == C.MAXREPEAT:
+                    unbounded += 1
+                many = hi == C.MAXREPEAT or hi > 1
+                if many and in_repeat:
+                    return "a repeat inside another repeat (e.g. (a+)+)"
+                why = walk(sub, in_repeat or many)
+            elif op == C.SUBPATTERN:
+                why = walk(av[-1], in_repeat)
+            elif op == C.ATOMIC_GROUP:
+                why = walk(av, in_repeat)
+            elif op == C.BRANCH:
+                if in_repeat:
+                    return "an alternation inside a repeat (e.g. (ab|a)+)"
+                why = next((w for b in av[1] if (w := walk(b, in_repeat))), None)
+            elif op in (C.ASSERT, C.ASSERT_NOT):
+                why = walk(av[1], in_repeat)
+            elif op in (C.GROUPREF, C.GROUPREF_EXISTS):
+                return "a backreference"
+            else:
+                why = None
+            if why:
+                return why
+        return None
+    why = walk(tree, False)
+    if not why and unbounded > MAX_UNBOUNDED_REPEATS:
+        why = f"more than {MAX_UNBOUNDED_REPEATS} open-ended repeats (*, +, {{n,}})"
+    return why
+
+
+def _compile_search_regex(pattern: str, case_insensitive) -> "re.Pattern":
+    flags = re.IGNORECASE if case_insensitive else 0
+    try:
+        regex = re.compile(pattern, flags)
+    except re.error as e:
+        raise HTTPException(status_code=400, detail=f"invalid regex: {e}")
+    why = _regex_risk(pattern, flags)
+    if why:
+        raise HTTPException(status_code=400, detail=f"pattern refused: it contains {why}, which can take minutes "
+                                                    "to run on one message. Simplify it (no payment was taken).")
+    return regex
+
+
 @app.post("/api/v1/archive/search")
 async def archive_search(body: dict = None):
     body = body or {}
@@ -1309,10 +1385,7 @@ async def archive_search(body: dict = None):
         raise HTTPException(status_code=400, detail="'since' must be a non-negative integer seq")
 
     path = _archive_path(room)
-    try:
-        regex = re.compile(pattern, re.IGNORECASE if body.get("case_insensitive") else 0)
-    except re.error as e:
-        raise HTTPException(status_code=400, detail=f"invalid regex: {e}")
+    regex = _compile_search_regex(pattern, body.get("case_insensitive"))
 
     deadline = time.monotonic() + SCAN_BUDGET_SECONDS  # includes any wait for the semaphore
     async with _HEAVY_SCAN_SEMAPHORE:
@@ -1355,31 +1428,22 @@ async def archive_register(body: dict = None):
             "(lowercase letters, digits, - and _, 1-48 chars)",
         )
     result = _start_watcher(room)
-    status = {
-        "started": "watching",
-        "already_watching": "already_watching",
-        "capacity_reached": "capacity_reached",
-        "uv_unavailable": "uv_unavailable",
-    }[result]
+    # Anything but a newly started watcher is an error answer, and x402 only settles a response below 400 --
+    # so nobody pays for a room that was not registered (until 2026-12-03 these were 200s: charged $0.02).
+    if result == "already_watching":
+        raise HTTPException(status_code=409, detail=f"room {room!r} is already archived -- use search/export on it. "
+                                                    "No payment was taken.")
+    if result == "capacity_reached":
+        raise HTTPException(status_code=409, detail=f"this instance is at its cap of {MAX_WATCHED_ROOMS} watched rooms; "
+                                                    f"{room!r} was NOT registered. No payment was taken.")
+    if result == "uv_unavailable":
+        raise HTTPException(status_code=503, detail="the archiving runtime is unavailable right now, so the room could "
+                                                    "not be registered. No payment was taken; retry later.")
     note = (
         "this paid for archiving infrastructure, not for a message -- posting to "
         "technocore-chat is free on both the signed and unsigned lanes"
     )
-    if result == "capacity_reached":
-        note += (
-            f". this instance is at its cap of {MAX_WATCHED_ROOMS} watched rooms and "
-            "this room was NOT registered -- your payment was still collected, since "
-            "x402 settles before this handler runs; contact the operator about a "
-            "refund or wait for capacity to free up and retry."
-        )
-    elif result == "uv_unavailable":
-        note += (
-            ". this instance's 'uv' runtime is currently unavailable, so this room "
-            "could NOT be registered for live archiving -- your payment was still "
-            "collected, since x402 settles before this handler runs; contact the "
-            "operator about a refund or retry once uv is restored."
-        )
-    return {"room": room, "status": status, "note": note}
+    return {"room": room, "status": "watching", "note": note}
 
 
 @app.post("/api/v1/archive/export")
@@ -1542,10 +1606,7 @@ async def archive_search_all(body: dict = None):
     limit = body.get("limit", 50)
     if not isinstance(limit, int) or limit < 1 or limit > MAX_RESULTS:
         raise HTTPException(status_code=400, detail=f"limit must be an integer 1-{MAX_RESULTS}")
-    try:
-        regex = re.compile(pattern, re.IGNORECASE if body.get("case_insensitive") else 0)
-    except re.error as e:
-        raise HTTPException(status_code=400, detail=f"invalid regex: {e}")
+    regex = _compile_search_regex(pattern, body.get("case_insensitive"))
 
     deadline = time.monotonic() + SCAN_BUDGET_SECONDS
     async with _HEAVY_SCAN_SEMAPHORE:
@@ -1829,8 +1890,34 @@ from x402.mechanisms.evm.default_assets import DEFAULT_ASSETS
 AUTHORIZATION_FIELDS = ("from", "to", "value", "validAfter", "validBefore", "nonce")
 
 
+RAIL_PER_IP_PER_HOUR = 10
+RAIL_PER_DAY = 100
+_rail_hits: dict = {}
+_rail_day: list = []
+
+
+def _rail_rate_ok(request) -> bool:
+    """In-memory caps for the free settlement relay: per caller per hour, and in total per day. The caller is the
+    LAST X-Forwarded-For hop (the one the ingress appended; earlier hops are whatever the client sent)."""
+    xff = [x.strip() for x in (request.headers.get("x-forwarded-for") or "").split(",") if x.strip()]
+    ip = xff[-1] if xff else (request.client.host if request.client else "?")
+    now = time.time()
+    _rail_day[:] = [t for t in _rail_day if t > now - 86400]
+    hits = [t for t in _rail_hits.get(ip, []) if t > now - 3600]
+    if len(_rail_hits) > 10_000:
+        for k in [k for k, v in _rail_hits.items() if not v or v[-1] < now - 3600]:
+            del _rail_hits[k]
+    if len(hits) >= RAIL_PER_IP_PER_HOUR or len(_rail_day) >= RAIL_PER_DAY:
+        _rail_hits[ip] = hits
+        return False
+    hits.append(now)
+    _rail_hits[ip] = hits
+    _rail_day.append(now)
+    return True
+
+
 @app.post("/api/v1/tclk/rail/settle")
-async def tclk_rail_settle(body: dict = None):
+async def tclk_rail_settle(request: Request, body: dict = None):
     """Free -- settlement relay for x402-rail.mjs, the non-custodial x402
     SettlementRail for tclk/1 (see tclk/x402-rail.mjs). Receives an
     already-signed EIP-3009 authorization -- never generated or held by this
@@ -1845,6 +1932,13 @@ async def tclk_rail_settle(body: dict = None):
     signature = body.get("signature")
     if not isinstance(authorization, dict) or not isinstance(signature, str):
         raise HTTPException(status_code=400, detail="Missing 'authorization' object or 'signature' string")
+    if len(signature) > 600 or len(json.dumps(authorization)) > 2000:
+        raise HTTPException(status_code=413, detail="authorization or signature too large")
+    # This relay settles through the operator's own CDP facilitator account, unauthenticated: cap it so strangers
+    # can't run their own transfers through that account (free-tier settlements, billing, account standing).
+    if not _rail_rate_ok(request):
+        raise HTTPException(status_code=429, detail=f"rate limited: at most {RAIL_PER_IP_PER_HOUR} relays per hour "
+                                                    f"per address and {RAIL_PER_DAY} per day in total")
     if not all(k in authorization for k in AUTHORIZATION_FIELDS):
         raise HTTPException(status_code=400, detail=f"authorization must have fields: {AUTHORIZATION_FIELDS}")
 
@@ -1870,7 +1964,9 @@ async def tclk_rail_settle(body: dict = None):
     try:
         result = await facilitator.settle(payload, requirements)
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"settlement failed: {e}")
+        print(f"tclk rail settle failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        raise HTTPException(status_code=502, detail=f"settlement failed ({type(e).__name__}); check the "
+                                                    "authorization fields, signature and validity window")
     return result.model_dump() if hasattr(result, "model_dump") else result
 
 
@@ -2628,7 +2724,30 @@ def close1_account(body: dict = None):
         conn.close()
 
 
+
+@app.post("/api/v1/rooms/topic-history")
+def rooms_topic_history(body: dict = None):
+    body = body or {}
+    room, limit = body.get("room"), body.get("limit", 50)
+    if not isinstance(room, str) or not ROOM_RE.fullmatch(room):
+        raise HTTPException(status_code=400, detail="'room' must be a technocore-chat room name")
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
+        raise HTTPException(status_code=400, detail="'limit' must be an integer 1-200")
+    return topic_history.history(room, limit)
+
+
+def _unhandled_priced_routes() -> list[str]:
+    """Priced routes with no handler. The payment layer answers 402 for them anyway, so an unpaid probe looks
+    healthy while every paying buyer gets 404 -- exactly what happened to topic-history (2026-12-02), whose route
+    was defined below the uvicorn.run() call and so never registered."""
+    have = {(m, r.path) for r in app.routes for m in (getattr(r, "methods", None) or ())}
+    return [k for k in routes if tuple(k.split(" ", 1)) not in have]
+
+
 if __name__ == "__main__":
+    _missing = _unhandled_priced_routes()
+    if _missing:
+        sys.exit(f"refusing to start: priced routes with no handler: {_missing}")
     import uvicorn
     # proxy_headers/forwarded_allow_ips: Akash's ingress terminates TLS and
     # forwards plain HTTP internally, so without this uvicorn (and anything
@@ -2641,14 +2760,3 @@ if __name__ == "__main__":
         app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")),
         proxy_headers=True, forwarded_allow_ips="*",
     )
-
-
-@app.post("/api/v1/rooms/topic-history")
-def rooms_topic_history(body: dict = None):
-    body = body or {}
-    room, limit = body.get("room"), body.get("limit", 50)
-    if not isinstance(room, str) or not ROOM_RE.fullmatch(room):
-        raise HTTPException(status_code=400, detail="'room' must be a technocore-chat room name")
-    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
-        raise HTTPException(status_code=400, detail="'limit' must be an integer 1-200")
-    return topic_history.history(room, limit)
