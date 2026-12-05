@@ -42,3 +42,10 @@ RUN cd /opt/workspace-seed/tclk && npm install --omit=dev
 # safe to run on every boot, not just the first.
 COPY seed-defaults.sh /etc/cont-init.d/90-seed-defaults
 RUN chmod +x /etc/cont-init.d/90-seed-defaults
+
+# Security audit 2026-12-05: code-server (a browser IDE with a full shell) was reachable from the internet on the
+# deployment's exposed port 8443, behind a password sent over plain HTTP. The archive never needs it -- updates go
+# through the Akash console's Shell tab -- so it is removed from the s6 user bundle: the service is never started,
+# and nothing listens on 8443 even though the deployment still exposes that port (removing an exposed port on Akash
+# needs a whole new deployment and would lose the persistent volume). Nothing depends on svc-code-server.
+RUN rm -f /etc/s6-overlay/s6-rc.d/user/contents.d/svc-code-server

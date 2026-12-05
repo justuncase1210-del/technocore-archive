@@ -18,3 +18,4 @@ __pycache__/
 *.pyc
 tclk/node_modules/
 mcp_publish/mcp-publisher*
+topic_history.db*
