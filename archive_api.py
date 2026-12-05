@@ -49,7 +49,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 import archive_store
 import close1_index
@@ -86,6 +86,14 @@ MAX_PATTERN_LEN = 200
 # leaving the cap effectively unbounded.
 MAX_WATCHED_ROOMS = 50
 ROOM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")  # matches technocore-chat's own NAME_RE
+PRIVATE_ROOM_PREFIXES = ("mb-", "p-")
+
+
+def _is_private_room(room: str) -> bool:
+    """Mailbox / private rooms (mb-..., p-...): on technocore-chat their name is the secret. They stay usable by
+    exact name (search, export, stats?room=, votes) but are never LISTED (/rooms, /stats, the MCP list tools) or
+    swept by search-all, so paying to archive someone's mailbox can't publish its name or content (2026-12-05 audit)."""
+    return room.startswith(PRIVATE_ROOM_PREFIXES)
 
 # room -> Popen, for processes THIS api instance has spawned. Only covers
 # same-process-lifetime dedup -- _is_already_watched below is what actually
@@ -641,7 +649,7 @@ routes: dict[str, RouteConfig] = {
         "$0.01",
         "Regex search across every archived room at once, not just one. Same matching "
         "rules as /api/v1/archive/search, but you don't need to already know which room "
-        "the content is in.",
+        "the content is in. Mailbox/private rooms (mb-, p-) are not included -- search those by exact name.",
         {"pattern": "flop", "case_insensitive": True, "limit": 50},
     ),
     "POST /api/v1/rooms/claim": _route(
@@ -907,6 +915,45 @@ class _SalesLog:
 
 
 app.add_middleware(_SalesLog)
+
+
+# Request-size cap (2026-12-05 audit). Added LAST so it runs FIRST -- before payment handling, the sales log and the
+# MCP app mounted at "/": the free routes and MCP read a body with no payment, so without this one huge request could
+# exhaust the box's memory. A chunked body is cut off once it passes the cap.
+MAX_REQUEST_BYTES = int(os.getenv("MAX_REQUEST_BYTES", str(1_000_000)))
+
+
+class _BodyCap:
+    def __init__(self, app, limit):
+        self.app, self.limit = app, limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        for k, v in scope.get("headers") or []:
+            if k == b"content-length":
+                try:
+                    too_big = int(v) > self.limit
+                except ValueError:
+                    too_big = True
+                if too_big:
+                    return await JSONResponse({"error": f"request body too large (max {self.limit} bytes)"},
+                                              status_code=413)(scope, receive, send)
+        seen = 0
+
+        async def capped():
+            nonlocal seen
+            msg = await receive()
+            if msg["type"] == "http.request":
+                seen += len(msg.get("body") or b"")
+                if seen > self.limit:
+                    raise HTTPException(status_code=413, detail="request body too large")
+            return msg
+
+        return await self.app(scope, capped, send)
+
+
+app.add_middleware(_BodyCap, limit=MAX_REQUEST_BYTES)
 
 # ownership.py: free reads + the free launch-promo claim go on the router (never
 # payment-gated); the two real paid actions (claim, allow) are registered directly
@@ -1194,7 +1241,7 @@ def _refresh_room_and_stats_caches() -> None:
                     entry["distinct_counts_estimated"] = True  # HyperLogLog, ~0.8% standard error
                 stats_out.append(entry)
         now = time.time()
-        _endpoint_cache["rooms"] = (now, {"rooms": rooms_out})
+        _endpoint_cache["rooms"] = (now, {"rooms": [r for r in rooms_out if not _is_private_room(r["room"])]})
         _endpoint_cache["stats:_all_"] = (now, {"rooms": stats_out})
     except Exception:
         pass  # never let a bad pass kill the watchdog loop that calls this
@@ -1582,6 +1629,8 @@ def _archive_search_all_scan(regex, limit, deadline):
     rooms_searched = []
     if ARCHIVE_DIR.exists():
         for path in sorted(ARCHIVE_DIR.glob("*.jsonl")):
+            if _is_private_room(path.stem):
+                continue
             for msg in _iter_messages(path):
                 if time.monotonic() > deadline:
                     return rooms_searched, results, path.stem
@@ -1686,7 +1735,7 @@ with sync_playwright() as p:
             else:
                 results.append({"type": t, "ok": False, "error": "unknown action type"})
         except Exception as e:
-            results.append({"type": t, "ok": False, "error": str(e)})
+            results.append({"type": t, "ok": False, "error": type(e).__name__ + ": " + str(e).splitlines()[0][:200] if str(e) else type(e).__name__})
     out = {"final_url": page.url, "final_title": page.title(), "results": results}
     browser.close()
 
@@ -1726,7 +1775,8 @@ async def web_browse(body: dict = None):
             timeout=int(timeout_ms / 1000) + 30,
         )
         if run.exit_code != 0:
-            raise HTTPException(status_code=502, detail=f"browse run failed: {run.stderr[-500:]}")
+            print(f"[browse] run failed: {run.stderr[-2000:]}", flush=True)
+            raise HTTPException(status_code=502, detail="browse run failed (the page could not be loaded or an action errored)")
         result_raw = await sbx.files.read("/tmp/browse_result.json")
         return json.loads(result_raw)
     finally:
@@ -1866,7 +1916,8 @@ def _tclk_audit_sync(contract: str) -> dict:
     try:
         verdict = json.loads(result.stdout)
     except ValueError:
-        raise HTTPException(status_code=502, detail=f"audit script failed: {(result.stderr or result.stdout)[-500:]}")
+        print(f"[tclk-audit] script failed for {contract}: {(result.stderr or result.stdout)[-2000:]}", flush=True)
+        raise HTTPException(status_code=502, detail="audit script failed; try again later")
 
     verdict["deal_room_fetch_status"] = deal_room_status
     verdict["archive_scan_complete"] = archive_scan_complete
@@ -2048,7 +2099,7 @@ def stats(room: str | None = None):
     hit = _endpoint_cache.get("stats:_all_")
     if hit is None:
         return {"rooms": [], "warming_up": True}
-    return hit[1]
+    return {**hit[1], "rooms": [e for e in hit[1].get("rooms", []) if not _is_private_room(e.get("room", ""))]}
 
 
 # ----------------------------------------------------------- MCP tools -------
